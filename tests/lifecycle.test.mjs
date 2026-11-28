@@ -610,3 +610,38 @@ test('Issue #124: startUpdate attaches VERSION_CHANGED + latestRelease on mismat
     s.clean();
   }
 });
+
+test('startUpdate reports RATE_LIMITED explicitly and succeeds via web fallback when api.github.com returns 403', async () => {
+  const s = sandbox();
+  try {
+    await assert.rejects(
+      () => startUpdate({
+        home: s.home, currentVersion: older.version, expectedVersion: newer.version,
+        project: { githubUrl: 'https://github.com/test/project' },
+        fetcher: async () => new Response('', { status: 403 })
+      }),
+      err => { assert.equal(err.code, 'RATE_LIMITED'); assert.match(err.message, /检查次数过多/); return true; }
+    );
+
+    const bytes = encodePackage(newer), digest = sha256(bytes), pkg = releaseName(newer.version);
+    await installPlugin({ home: s.home, bundle: older, stop });
+    let capturedPlan = null;
+    const started = await startUpdate({
+      home: s.home, currentVersion: older.version, expectedVersion: newer.version,
+      project: { githubUrl: 'https://github.com/test/project' },
+      fetcher: async (url, init = {}) => {
+        if (url.startsWith('https://api.github.com/')) return new Response('', { status: 403 });
+        if (url.endsWith('/releases/latest') && init.method === 'HEAD') return new Response(null, { status: 302, headers: { location: `https://github.com/test/project/releases/tag/v${newer.version}` } });
+        if (url.endsWith('.sha256')) return new Response(`${digest}  ${pkg}\n`, { status: 200 });
+        if (url.endsWith(pkg) && init.method === 'HEAD') return new Response(null, { status: 302, headers: { location: 'https://release-assets.githubusercontent.com/pkg' } });
+        throw new Error('Unexpected URL: ' + url);
+      },
+      launch: async (_script, planPath) => { capturedPlan = JSON.parse(readFileSync(planPath, 'utf8')); return process.pid; }
+    });
+    assert.equal(started.status, 'preparing');
+    assert.equal(started.version, newer.version);
+    assert.equal(capturedPlan?.asset?.sha256, digest);
+  } finally {
+    s.clean();
+  }
+});

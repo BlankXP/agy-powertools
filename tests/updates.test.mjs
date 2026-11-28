@@ -90,3 +90,152 @@ test('createUpdateCheckStore throttles checks by TTL, triggers immediately on An
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('checkForUpdates falls back to GitHub web redirect and .sha256 verification on 403/429 without auth', async () => {
+  const options = { currentVersion: '2.16.3', project: { githubUrl: 'https://github.com/owner/repo' } };
+  const digest = 'b'.repeat(64);
+  const pkg = 'agy-powertools-v2.17.1.bundle.gz';
+  const calls = [];
+  const res = await checkForUpdates({
+    ...options,
+    fetcher: async (url, init = {}) => {
+      assert.equal(init.headers?.Authorization, undefined);
+      calls.push(url);
+      if (url.startsWith('https://api.github.com/')) return new Response('', { status: 403 });
+      if (url === 'https://github.com/owner/repo/releases/latest') {
+        assert.equal(init.method, 'HEAD');
+        assert.equal(init.redirect, 'manual');
+        return new Response(null, { status: 302, headers: { location: 'https://github.com/owner/repo/releases/tag/v2.17.1' } });
+      }
+      if (url === `https://github.com/owner/repo/releases/download/v2.17.1/${pkg}.sha256`) {
+        return new Response(null, { status: 302, headers: { location: 'https://release-assets.githubusercontent.com/checksum' } });
+      }
+      if (url === 'https://release-assets.githubusercontent.com/checksum') return new Response(`${digest}  ${pkg}\n`, { status: 200 });
+      if (url === `https://github.com/owner/repo/releases/download/v2.17.1/${pkg}`) {
+        assert.equal(init.method, 'HEAD');
+        return new Response(null, { status: 302, headers: { location: 'https://release-assets.githubusercontent.com/bundle' } });
+      }
+      throw new Error('Unexpected URL: ' + url);
+    }
+  });
+  assert.equal(res.status, 'available');
+  assert.equal(res.version, '2.17.1');
+  assert.equal(res.canInstall, true);
+  assert.equal(res.asset?.sha256, digest);
+  assert.equal(calls.length, 5);
+
+  // Already current skips asset probes; /releases redirect reports no-release
+  const curCalls = [];
+  const cur = await checkForUpdates({
+    ...options,
+    currentVersion: '2.17.1',
+    fetcher: async url => {
+      curCalls.push(url);
+      return url.startsWith('https://api.github.com/')
+        ? new Response('', { status: 429 })
+        : new Response(null, { status: 302, headers: { location: '/owner/repo/releases/tag/v2.17.1' } });
+    }
+  });
+  assert.equal(cur.status, 'current');
+  assert.equal(curCalls.length, 2);
+
+  const noRel = await checkForUpdates({
+    ...options,
+    fetcher: async url => url.startsWith('https://api.github.com/')
+      ? new Response('', { status: 403 })
+      : new Response(null, { status: 302, headers: { location: 'https://github.com/owner/repo/releases' } })
+  });
+  assert.equal(noRel.status, 'no-release');
+});
+
+test('web fallback enforces origin, tag, checksum, and transient-error guards', async () => {
+  const options = { currentVersion: '2.16.3', project: { githubUrl: 'https://github.com/owner/repo' } };
+  const digest = 'c'.repeat(64);
+  const pkg = 'agy-powertools-v2.17.1.bundle.gz';
+
+  for (const badLoc of ['https://evil.example/owner/repo/releases/tag/v2.17.1', 'https://github.com/other/repo/releases/tag/v2.17.1', 'https://github.com/owner/repo/releases/tag/v2.17.1?q=1']) {
+    const res = await checkForUpdates({
+      ...options,
+      fetcher: async url => url.startsWith('https://api.github.com/')
+        ? new Response('', { status: 403 })
+        : new Response(null, { status: 302, headers: { location: badLoc } })
+    });
+    assert.equal(res.status, 'rate-limited');
+  }
+
+  const pre = await checkForUpdates({
+    ...options,
+    fetcher: async url => url.startsWith('https://api.github.com/')
+      ? new Response('', { status: 403 })
+      : new Response(null, { status: 302, headers: { location: 'https://github.com/owner/repo/releases/tag/v2.18.0-rc.1' } })
+  });
+  assert.equal(pre.status, 'unsupported-release');
+
+  const withTag = fn => checkForUpdates({
+    ...options,
+    fetcher: async (url, init) => {
+      if (url.startsWith('https://api.github.com/')) return new Response('', { status: 403 });
+      if (url.endsWith('/releases/latest')) return new Response(null, { status: 302, headers: { location: 'https://github.com/owner/repo/releases/tag/v2.17.1' } });
+      return fn(url, init);
+    }
+  });
+
+  // Invalid checksum / oversized checksum / untrusted redirect -> available with canInstall=false
+  const badSha = await withTag(() => new Response(`${digest}  wrong.bundle.gz\n`, { status: 200 }));
+  assert.equal(badSha.status, 'available');
+  assert.equal(badSha.canInstall, false);
+
+  const badShaHop = await withTag(() => new Response(null, { status: 302, headers: { location: 'https://evil.example/pkg.sha256' } }));
+  assert.equal(badShaHop.status, 'available');
+  assert.equal(badShaHop.canInstall, false);
+
+  const oversizedHeader = await withTag(() => new Response(`${digest}  ${pkg}\n`, { status: 200, headers: { 'content-length': '8192' } }));
+  assert.equal(oversizedHeader.status, 'available');
+  assert.equal(oversizedHeader.canInstall, false);
+
+  const oversizedStream = await withTag(() => new Response('x'.repeat(5000), { status: 200 }));
+  assert.equal(oversizedStream.status, 'available');
+  assert.equal(oversizedStream.canInstall, false);
+
+  const badHop = await withTag(url => url.endsWith('.sha256')
+    ? new Response(`${digest}  ${pkg}\n`, { status: 200 })
+    : new Response(null, { status: 302, headers: { location: 'https://evil.example/pkg.gz' } }));
+  assert.equal(badHop.status, 'available');
+  assert.equal(badHop.canInstall, false);
+
+  // Same-origin github.com asset redirect must be followed rather than blindly accepted
+  const githubHop404 = await withTag(url => {
+    if (url.endsWith('.sha256')) return new Response(`${digest}  ${pkg}\n`, { status: 200 });
+    if (url === `https://github.com/owner/repo/releases/download/v2.17.1/${pkg}`) {
+      return new Response(null, { status: 301, headers: { location: `https://github.com/Owner/Repo/releases/download/v2.17.1/${pkg}` } });
+    }
+    if (url === `https://github.com/Owner/Repo/releases/download/v2.17.1/${pkg}`) {
+      return new Response('', { status: 404 });
+    }
+    throw new Error('Unexpected URL: ' + url);
+  });
+  assert.equal(githubHop404.status, 'available');
+  assert.equal(githubHop404.canInstall, false);
+
+  const githubHopOk = await withTag(url => {
+    if (url.endsWith('.sha256')) return new Response(`${digest}  ${pkg}\n`, { status: 200 });
+    if (url === `https://github.com/owner/repo/releases/download/v2.17.1/${pkg}`) {
+      return new Response(null, { status: 301, headers: { location: `https://github.com/Owner/Repo/releases/download/v2.17.1/${pkg}` } });
+    }
+    if (url === `https://github.com/Owner/Repo/releases/download/v2.17.1/${pkg}`) {
+      return new Response(null, { status: 302, headers: { location: 'https://release-assets.githubusercontent.com/bundle' } });
+    }
+    throw new Error('Unexpected URL: ' + url);
+  });
+  assert.equal(githubHopOk.status, 'available');
+  assert.equal(githubHopOk.canInstall, true);
+
+  // Transient 503 during checksum fetch or bundle HEAD probe -> rate-limited (does not falsely downgrade canInstall)
+  const transientSha = await withTag(() => new Response('', { status: 503 }));
+  assert.equal(transientSha.status, 'rate-limited');
+
+  const transientAsset = await withTag(url => url.endsWith('.sha256')
+    ? new Response(`${digest}  ${pkg}\n`, { status: 200 })
+    : new Response('', { status: 503 }));
+  assert.equal(transientAsset.status, 'rate-limited');
+});
